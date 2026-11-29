@@ -587,6 +587,17 @@ function Pathing.on_path_finished(rec, event)
   end
 end
 
+--- Terminal give-up once the repath budget is spent: straight-line
+--- fallback beats freezing — the autopilot straddles what it can — but
+--- only for goals that need arrival. Skipped purposes (patrol by
+--- default) get dead-marked and skipped.
+local function give_up(entity, nav)
+  if not nav.opts.skip_straightline_fallback[nav.purpose] then
+    set_autopilot(entity, nav, nav.goal)
+  end
+  nav.failed = true
+end
+
 --- Per-call-site stall watchdog. If speed ~0 while far from goal for
 --- N ticks, bump waypoint or re-request path (max ~3 repaths, then give up
 --- and let vanilla autopilot grind). Must be cheap: runs every ~20 ticks
@@ -632,8 +643,14 @@ function Pathing.tick(rec)
       if request_path(rec) == "rejected" then
         --- Real rejections count toward give-up wherever they happen —
         --- otherwise watchdog-spaced attempts (≥cooldown apart) never
-        --- exhaust the budget and a dead API loops forever.
+        --- exhaust the budget and a dead API loops forever. Enforce the
+        --- terminal budget here too: the speed-based stall path below
+        --- early-returns while the spider creeps over STALL_SPEED.
         nav.repath_count = (nav.repath_count or 0) + 1
+        if nav.repath_count > MAX_REPATHS then
+          give_up(entity, nav)
+          return
+        end
       end
       if nav.request_id then
         --- A request is in flight: drop whatever the autopilot was doing
@@ -708,13 +725,7 @@ function Pathing.tick(rec)
       nav.repath_count = nav.repath_count - 1
     end
   else
-    --- Same rule: straight-line fallback beats freezing — the autopilot
-    --- straddles what it can — but only for goals that need arrival.
-    --- Skipped purposes (patrol by default) get dead-marked and skipped.
-    if not nav.opts.skip_straightline_fallback[nav.purpose] then
-      set_autopilot(entity, nav, nav.goal)
-    end
-    nav.failed = true
+    give_up(entity, nav)
   end
 end
 
