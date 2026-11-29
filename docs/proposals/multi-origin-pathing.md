@@ -8,7 +8,7 @@ Status: idea — not implemented. Stolen from **SpidertronEnhancements** 1.11.0 
 
 ## What to steal
 
-**Leg-origin path requests** (SE `pathfinder.lua:57-73`): spidertron legs straddle obstacles, so `request_path` once per *odd-indexed leg* (`i % 2 == 1`) using the leg's own position and `leg.prototype.collision_mask` (`colliding_with_tiles_only`, `consider_tile_transitions`). First success wins; failures aggregate per `(unit_number, start_tick)`. Fallback non-tile mask `{large_entity=true}` for legs that collide with "player" layer (`:12-22`).
+**Leg-origin path requests** (SE `pathfinder.lua:57-73`): spidertron legs straddle obstacles, so `request_path` once per *odd-indexed leg* (`i % 2 == 1`) using the leg's own position and `leg.prototype.collision_mask` (`colliding_with_tiles_only`, `consider_tile_transitions`). First success wins; failures aggregate per `(unit_number, start_tick)`. Fallback vacuous mask for legs that collide with "player" layer (`:12-22`): SE used `{large_entity=true}`, but that layer is not registered in 2.x and `request_path` rejects unknown layer names — the lib substitutes `{layers={}}` (empty = collides with nothing) instead.
 
 **Goal snapping** (SE `:60-66`): `surface.find_non_colliding_position(leg_name, clicked_position, 10, 2)` relocates water/lava-clicks to walkable land before requesting.
 

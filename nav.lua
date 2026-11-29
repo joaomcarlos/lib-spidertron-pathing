@@ -94,13 +94,15 @@ end
 
 --- Collision mask for a leg-origin request: the leg's own mask plus the
 --- tiles-only/transition flags from SPIDER_PATH_MASK. A leg that already
---- collides with `player`-layer tiles gets a vacuous mask instead: with
---- colliding_with_tiles_only, pure entity layers collide with nothing, so
---- the pathfinder straight-lines — a usable route beats none.
+--- collides with `player`-layer tiles gets an empty mask instead: no
+--- layers set means it collides with nothing, so the pathfinder
+--- straight-lines — a usable route beats none. (The 1.1-era
+--- `large_entity` layer SE used for this is not registered in 2.x;
+--- request_path rejects unknown layer names.)
 local function leg_path_mask(leg)
   local layers = leg.prototype.collision_mask.layers
   if layers and layers["player"] then
-    layers = {large_entity = true}
+    layers = {}
   end
   return {
     layers = layers,
