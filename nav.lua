@@ -266,7 +266,7 @@ local function log_request_failure(err)
     e.n = e.n + 1
     return
   end
-  local suffix = e and (" x" .. (e.n + 1) .. " suppressed") or ""
+  local suffix = (e and e.n > 0) and (" x" .. e.n .. " suppressed") or ""
   fail_log_at[reason] = {at = now, n = 0}
   log("lib-spidertron-pathing: request_path failed: " .. reason .. suffix)
 end
