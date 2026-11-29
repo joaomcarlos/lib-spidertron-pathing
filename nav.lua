@@ -422,6 +422,10 @@ function Pathing.order_move(rec, goal, opts)
     repath_count = 0,
     retry_count = 0,
     use_queue = nil,
+    --- API-failure backoff is API health, not goal state: a fresh order is
+    --- a re-ask on the consumer's cadence, so the cooldown carries across
+    --- re-orders or a dead API is hit every cadence tick forever.
+    request_failed_at = old_nav and old_nav.request_failed_at,
     purpose = o.purpose,
     opts = o,
   }
