@@ -29,6 +29,8 @@ local ARRIVE_DIST_SQ = 16      --- ~4 tiles
 local WAYPOINT_REACH_SQ = 9    --- waypoint counts as reached within ~3 tiles
 local MIN_PATH_DIST_SQ = 400   --- closer than ~20 tiles: vanilla autopilot is enough
 local REQUEST_TIMEOUT = 300    --- ~5s: a request older than this is treated as lost
+local REQUEST_FAIL_COOLDOWN = 1200 --- ~20s between re-requests after an API rejection
+local FAIL_LOG_INTERVAL = 3600 --- per unique failure reason: at most one log line/minute
 local GOAL_BLACKLIST_TTL = 18000 --- ~5min: must outlast a fallback round-trip or the next spider just retries the dead goal
 local GOAL_KEY_Q = 8            --- goal positions quantized to 8-tile cells
 local STUCK_TICKS = 180         --- ~3s window for the position watchdog
@@ -252,11 +254,29 @@ local function track_request(request_id, tag, purpose)
   request_map()[request_id] = {tag = tag, purpose = purpose}
 end
 
+--- request_path rejections rate-limit to one line per unique reason per
+--- FAIL_LOG_INTERVAL: the large_entity incident flooded factorio-current.log
+--- at ~2/s forever. Runtime-only diagnostics, stays out of storage.
+local fail_log_at = {}
+local function log_request_failure(err)
+  local reason = tostring(err)
+  local now = game.tick
+  local e = fail_log_at[reason]
+  if e and (now - e.at) < FAIL_LOG_INTERVAL then
+    e.n = e.n + 1
+    return
+  end
+  local suffix = e and (" x" .. (e.n + 1) .. " suppressed") or ""
+  fail_log_at[reason] = {at = now, n = 0}
+  log("lib-spidertron-pathing: request_path failed: " .. reason .. suffix)
+end
+
 --- Issue an async path request for the entity's current nav.goal and track
 --- it. Any previous pending request is un-tracked first so at most one
 --- request per record is live: stale completions then die inside
---- Pathing.take_request. Failures are silent: vanilla autopilot is already
---- walking to nav.goal.
+--- Pathing.take_request. An API rejection rate-limits its log line and
+--- cools down re-requests (REQUEST_FAIL_COOLDOWN); vanilla autopilot is
+--- already walking to nav.goal.
 local function request_path(rec)
   local nav = rec.nav
   local entity = rec.entity
@@ -275,6 +295,12 @@ local function request_path(rec)
   --- request is already in flight, keep waiting for it — orphaning it and
   --- refusing to re-request left spiders standing forever.
   if nav.path_goal and Util.distance_sq(nav.path_goal, nav.goal) < min_dist_sq then
+    return
+  end
+  --- An API rejection won't fix itself next tick: callers re-ask on their
+  --- own cadence (consumer re-orders, stall watchdog) and each failure
+  --- would log again. Cool down; straight-line autopilot keeps walking.
+  if nav.request_failed_at and (game.tick - nav.request_failed_at) < REQUEST_FAIL_COOLDOWN then
     return
   end
   if nav.request_id then
@@ -298,9 +324,11 @@ local function request_path(rec)
   if ok and request_id then
     nav.request_id = request_id
     nav.request_since = game.tick
+    nav.request_failed_at = nil
     track_request(request_id, opts.request_tag or entity.unit_number, nav.purpose or "command")
   elseif not ok then
-    log("lib-spidertron-pathing: request_path failed: " .. tostring(request_id))
+    nav.request_failed_at = game.tick
+    log_request_failure(request_id)
   end
 end
 
