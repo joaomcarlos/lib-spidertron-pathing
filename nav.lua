@@ -258,6 +258,12 @@ end
 --- FAIL_LOG_INTERVAL: the large_entity incident flooded factorio-current.log
 --- at ~2/s forever. Runtime-only diagnostics, stays out of storage.
 local fail_log_at = {}
+--- API-failure health is global, not per-record: request_path throws on
+--- argument validation, which is identical for every caller, so a throw
+--- means the lib's call shape is broken for everyone. Kept at module
+--- scope so no nav lifecycle (order_move rebuild, reset, cancel) can
+--- wipe it — a reset+reorder loop must still respect the cooldown.
+local api_failed_at = nil
 local function log_request_failure(err)
   local reason = tostring(err)
   local now = game.tick
@@ -304,7 +310,7 @@ local function request_path(rec)
   --- An API rejection won't fix itself next tick: callers re-ask on their
   --- own cadence (consumer re-orders, stall watchdog) and each failure
   --- would log again. Cool down; straight-line autopilot keeps walking.
-  if nav.request_failed_at and (game.tick - nav.request_failed_at) < REQUEST_FAIL_COOLDOWN then
+  if api_failed_at and (game.tick - api_failed_at) < REQUEST_FAIL_COOLDOWN then
     return "cooldown"
   end
   if nav.request_id then
@@ -327,7 +333,7 @@ local function request_path(rec)
   if ok and request_id then
     nav.request_id = request_id
     nav.request_since = game.tick
-    nav.request_failed_at = nil
+    api_failed_at = nil
     --- Dedupe marker rides only on an issued request: a rejected call
     --- leaves path_goal nil so post-cooldown re-asks aren't blocked by
     --- a request that never existed.
@@ -335,7 +341,7 @@ local function request_path(rec)
     track_request(request_id, opts.request_tag or entity.unit_number, nav.purpose or "command")
     return "issued"
   elseif not ok then
-    nav.request_failed_at = game.tick
+    api_failed_at = game.tick
     log_request_failure(request_id)
     return "rejected"
   end
@@ -422,10 +428,6 @@ function Pathing.order_move(rec, goal, opts)
     repath_count = 0,
     retry_count = 0,
     use_queue = nil,
-    --- API-failure backoff is API health, not goal state: a fresh order is
-    --- a re-ask on the consumer's cadence, so the cooldown carries across
-    --- re-orders or a dead API is hit every cadence tick forever.
-    request_failed_at = old_nav and old_nav.request_failed_at,
     purpose = o.purpose,
     opts = o,
   }
@@ -644,29 +646,29 @@ function Pathing.tick(rec)
     if moved < STUCK_DIST_SQ and not nav.failed and not Pathing.arrived(rec) then
       nav.origin_idx = 0
       nav.path_goal = nil
-      if request_path(rec) == "rejected" then
-        --- Real rejections count toward give-up wherever they happen —
-        --- otherwise watchdog-spaced attempts (≥cooldown apart) never
-        --- exhaust the budget and a dead API loops forever. Enforce the
-        --- terminal budget here too: the speed-based stall path below
-        --- early-returns while the spider creeps over STALL_SPEED.
+      --- Same outcome accounting as the stall path: anything but a
+      --- cooldown suppression spends one shared repath unit. Rejections
+      --- prove the API is dead; issued-but-lost requests and
+      --- deterministic skips are also failed interventions — any of
+      --- them looping free here (the stall path below early-returns
+      --- while the spider creeps over STALL_SPEED) never terminates.
+      if request_path(rec) ~= "cooldown" then
         nav.repath_count = (nav.repath_count or 0) + 1
         if nav.repath_count > MAX_REPATHS then
           give_up(entity, nav)
+          return
         end
-        --- This counted rejection was the tick's one budget spend —
-        --- falling through would let the stall path's pre-increment
-        --- charge the same rejection a second unit.
+        if nav.request_id then
+          --- A request is in flight: drop whatever the autopilot was
+          --- doing and wait for the refined route.
+          set_autopilot(entity, nav, nil)
+        end
+        --- This counted outcome was the tick's one budget spend —
+        --- falling through would let the stall path charge it again.
         return
       end
-      if nav.request_id then
-        --- A request is in flight: drop whatever the autopilot was doing
-        --- and wait for the refined route. Skipped/rejected calls keep
-        --- the current autopilot — clearing it during the failure
-        --- cooldown parked spiders instead of straight-lining on.
-        set_autopilot(entity, nav, nil)
-        return
-      end
+      --- "cooldown": suppressed, no spend — keep the straight-line
+      --- autopilot and fall through to settle/stall handling.
     end
   elseif not nav.stuck_pos then
     nav.stuck_pos = {x = entity.position.x, y = entity.position.y}
