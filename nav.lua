@@ -276,10 +276,11 @@ end
 --- request per record is live: stale completions then die inside
 --- Pathing.take_request. An API rejection rate-limits its log line and
 --- cools down re-requests (REQUEST_FAIL_COOLDOWN); vanilla autopilot is
---- already walking to nav.goal. Returns true when the API was actually
---- invoked (issued or rejected); nil when the call was skipped (no goal,
---- short hop, same-goal dedupe, cooldown) — callers use it to keep retry
---- budgets counting real attempts, not suppressed re-asks.
+--- already walking to nav.goal. Returns "issued" when a request is in
+--- flight, "rejected" when the API threw, "cooldown" when suppressed by
+--- REQUEST_FAIL_COOLDOWN, and nil when skipped for deterministic reasons
+--- (no goal, short hop, same-goal dedupe) — callers use it so retry
+--- budgets count real attempts, not suppressed re-asks.
 local function request_path(rec)
   local nav = rec.nav
   local entity = rec.entity
@@ -304,7 +305,7 @@ local function request_path(rec)
   --- own cadence (consumer re-orders, stall watchdog) and each failure
   --- would log again. Cool down; straight-line autopilot keeps walking.
   if nav.request_failed_at and (game.tick - nav.request_failed_at) < REQUEST_FAIL_COOLDOWN then
-    return
+    return "cooldown"
   end
   if nav.request_id then
     Pathing.take_request(nav.request_id)
@@ -332,11 +333,12 @@ local function request_path(rec)
     --- a request that never existed.
     nav.path_goal = {x = nav.goal.x, y = nav.goal.y}
     track_request(request_id, opts.request_tag or entity.unit_number, nav.purpose or "command")
+    return "issued"
   elseif not ok then
     nav.request_failed_at = game.tick
     log_request_failure(request_id)
+    return "rejected"
   end
-  return true
 end
 
 --- Advance nav.wp_index past every waypoint the entity has effectively
@@ -627,7 +629,12 @@ function Pathing.tick(rec)
     if moved < STUCK_DIST_SQ and not nav.failed and not Pathing.arrived(rec) then
       nav.origin_idx = 0
       nav.path_goal = nil
-      request_path(rec)
+      if request_path(rec) == "rejected" then
+        --- Real rejections count toward give-up wherever they happen —
+        --- otherwise watchdog-spaced attempts (≥cooldown apart) never
+        --- exhaust the budget and a dead API loops forever.
+        nav.repath_count = (nav.repath_count or 0) + 1
+      end
       if nav.request_id then
         --- A request is in flight: drop whatever the autopilot was doing
         --- and wait for the refined route. Skipped/rejected calls keep
@@ -694,9 +701,10 @@ function Pathing.tick(rec)
     nav.retry_count = 0
     nav.origin_idx = 0
     nav.path_goal = nil --- re-request must bypass the same-goal dedupe
-    if not request_path(rec) then
-      --- No attempt was made (failure cooldown, short hop): refund —
-      --- the budget counts real rejections, not suppressed re-asks.
+    if request_path(rec) == "cooldown" then
+      --- Suppressed by the failure cooldown: not an attempt — refund so
+      --- the budget counts real outcomes (rejections, skips, issues),
+      --- not backoff windows.
       nav.repath_count = nav.repath_count - 1
     end
   else
