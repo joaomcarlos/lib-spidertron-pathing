@@ -653,8 +653,11 @@ function Pathing.tick(rec)
         nav.repath_count = (nav.repath_count or 0) + 1
         if nav.repath_count > MAX_REPATHS then
           give_up(entity, nav)
-          return
         end
+        --- This counted rejection was the tick's one budget spend —
+        --- falling through would let the stall path's pre-increment
+        --- charge the same rejection a second unit.
+        return
       end
       if nav.request_id then
         --- A request is in flight: drop whatever the autopilot was doing
