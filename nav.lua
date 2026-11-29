@@ -276,7 +276,10 @@ end
 --- request per record is live: stale completions then die inside
 --- Pathing.take_request. An API rejection rate-limits its log line and
 --- cools down re-requests (REQUEST_FAIL_COOLDOWN); vanilla autopilot is
---- already walking to nav.goal.
+--- already walking to nav.goal. Returns true when the API was actually
+--- invoked (issued or rejected); nil when the call was skipped (no goal,
+--- short hop, same-goal dedupe, cooldown) — callers use it to keep retry
+--- budgets counting real attempts, not suppressed re-asks.
 local function request_path(rec)
   local nav = rec.nav
   local entity = rec.entity
@@ -307,7 +310,6 @@ local function request_path(rec)
     Pathing.take_request(nav.request_id)
     nav.request_id = nil
   end
-  nav.path_goal = {x = nav.goal.x, y = nav.goal.y}
   local start, bounding_box, mask = path_origin(rec)
   local ok, request_id = pcall(function()
     return entity.surface.request_path {
@@ -325,11 +327,16 @@ local function request_path(rec)
     nav.request_id = request_id
     nav.request_since = game.tick
     nav.request_failed_at = nil
+    --- Dedupe marker rides only on an issued request: a rejected call
+    --- leaves path_goal nil so post-cooldown re-asks aren't blocked by
+    --- a request that never existed.
+    nav.path_goal = {x = nav.goal.x, y = nav.goal.y}
     track_request(request_id, opts.request_tag or entity.unit_number, nav.purpose or "command")
   elseif not ok then
     nav.request_failed_at = game.tick
     log_request_failure(request_id)
   end
+  return true
 end
 
 --- Advance nav.wp_index past every waypoint the entity has effectively
@@ -618,11 +625,15 @@ function Pathing.tick(rec)
     nav.stuck_pos = {x = entity.position.x, y = entity.position.y}
     nav.stuck_tick = now
     if moved < STUCK_DIST_SQ and not nav.failed and not Pathing.arrived(rec) then
-      set_autopilot(entity, nav, nil)
       nav.origin_idx = 0
       nav.path_goal = nil
       request_path(rec)
       if nav.request_id then
+        --- A request is in flight: drop whatever the autopilot was doing
+        --- and wait for the refined route. Skipped/rejected calls keep
+        --- the current autopilot — clearing it during the failure
+        --- cooldown parked spiders instead of straight-lining on.
+        set_autopilot(entity, nav, nil)
         return
       end
     end
@@ -683,7 +694,11 @@ function Pathing.tick(rec)
     nav.retry_count = 0
     nav.origin_idx = 0
     nav.path_goal = nil --- re-request must bypass the same-goal dedupe
-    request_path(rec)
+    if not request_path(rec) then
+      --- No attempt was made (failure cooldown, short hop): refund —
+      --- the budget counts real rejections, not suppressed re-asks.
+      nav.repath_count = nav.repath_count - 1
+    end
   else
     --- Same rule: straight-line fallback beats freezing — the autopilot
     --- straddles what it can — but only for goals that need arrival.
