@@ -719,20 +719,24 @@ function Pathing.tick(rec)
   end
 
   --- Out of waypoints (or none yet): re-request the path a few times, then
-  --- give up — never straight-line the goal.
-  nav.repath_count = (nav.repath_count or 0) + 1
-  if nav.repath_count <= MAX_REPATHS then
-    nav.retry_count = 0
-    nav.origin_idx = 0
-    nav.path_goal = nil --- re-request must bypass the same-goal dedupe
-    if request_path(rec) == "cooldown" then
-      --- Suppressed by the failure cooldown: not an attempt — refund so
-      --- the budget counts real outcomes (rejections, skips, issues),
-      --- not backoff windows.
-      nav.repath_count = nav.repath_count - 1
+  --- give up — never straight-line the goal. Dead records stop here: a
+  --- failed nav never spends another API call.
+  if nav.failed then
+    return
+  end
+  nav.retry_count = 0
+  nav.origin_idx = 0
+  nav.path_goal = nil --- re-request must bypass the same-goal dedupe
+  --- Outcome-based like the position watchdog: the call is classified
+  --- first, then the budget spends on real outcomes only — issue,
+  --- rejection, deterministic skip. A cooldown-suppressed call is no
+  --- attempt, and give-up can only be triggered by an outcome, never by
+  --- the counter crossing MAX on a suppressed or unmade call.
+  if request_path(rec) ~= "cooldown" then
+    nav.repath_count = (nav.repath_count or 0) + 1
+    if nav.repath_count > MAX_REPATHS then
+      give_up(entity, nav)
     end
-  else
-    give_up(entity, nav)
   end
 end
 
