@@ -29,6 +29,8 @@ local ARRIVE_DIST_SQ = 16      --- ~4 tiles
 local WAYPOINT_REACH_SQ = 9    --- waypoint counts as reached within ~3 tiles
 local MIN_PATH_DIST_SQ = 400   --- closer than ~20 tiles: vanilla autopilot is enough
 local REQUEST_TIMEOUT = 300    --- ~5s: a request older than this is treated as lost
+local REQUEST_FAIL_COOLDOWN = 1200 --- ~20s between re-requests after an API rejection
+local FAIL_LOG_INTERVAL = 3600 --- per unique failure reason: at most one log line/minute
 local GOAL_BLACKLIST_TTL = 18000 --- ~5min: must outlast a fallback round-trip or the next spider just retries the dead goal
 local GOAL_KEY_Q = 8            --- goal positions quantized to 8-tile cells
 local STUCK_TICKS = 180         --- ~3s window for the position watchdog
@@ -94,13 +96,15 @@ end
 
 --- Collision mask for a leg-origin request: the leg's own mask plus the
 --- tiles-only/transition flags from SPIDER_PATH_MASK. A leg that already
---- collides with `player`-layer tiles gets a vacuous mask instead: with
---- colliding_with_tiles_only, pure entity layers collide with nothing, so
---- the pathfinder straight-lines — a usable route beats none.
+--- collides with `player`-layer tiles gets an empty mask instead: no
+--- layers set means it collides with nothing, so the pathfinder
+--- straight-lines — a usable route beats none. (The 1.1-era
+--- `large_entity` layer SE used for this is not registered in 2.x;
+--- request_path rejects unknown layer names.)
 local function leg_path_mask(leg)
   local layers = leg.prototype.collision_mask.layers
   if layers and layers["player"] then
-    layers = {large_entity = true}
+    layers = {}
   end
   return {
     layers = layers,
@@ -250,11 +254,45 @@ local function track_request(request_id, tag, purpose)
   request_map()[request_id] = {tag = tag, purpose = purpose}
 end
 
+--- request_path rejections rate-limit to one line per unique reason per
+--- FAIL_LOG_INTERVAL: the large_entity incident flooded factorio-current.log
+--- at ~2/s forever. Runtime-only diagnostics, stays out of storage.
+local fail_log_at = {}
+--- API-failure health lives in storage keyed by unit_number: storage is
+--- the only deterministic state (save/load and MP joining clients share
+--- it) — a module local would let a joining client disagree on whether
+--- to call request_path and desync. Per-entity, not global: consumers
+--- pass their own collision_mask, so a throw can be one caller's bad
+--- args — a global window would let one bad record starve the fleet.
+--- No nav lifecycle (order_move rebuild, reset, cancel) can wipe it.
+local function api_fail_map()
+  local s = lib_storage()
+  s.api_fail = s.api_fail or {}
+  return s.api_fail
+end
+local function log_request_failure(err)
+  local reason = tostring(err)
+  local now = game.tick
+  local e = fail_log_at[reason]
+  if e and (now - e.at) < FAIL_LOG_INTERVAL then
+    e.n = e.n + 1
+    return
+  end
+  local suffix = (e and e.n > 0) and (" x" .. e.n .. " suppressed") or ""
+  fail_log_at[reason] = {at = now, n = 0}
+  log("lib-spidertron-pathing: request_path failed: " .. reason .. suffix)
+end
+
 --- Issue an async path request for the entity's current nav.goal and track
 --- it. Any previous pending request is un-tracked first so at most one
 --- request per record is live: stale completions then die inside
---- Pathing.take_request. Failures are silent: vanilla autopilot is already
---- walking to nav.goal.
+--- Pathing.take_request. An API rejection rate-limits its log line and
+--- cools down re-requests (REQUEST_FAIL_COOLDOWN); vanilla autopilot is
+--- already walking to nav.goal. Returns "issued" when a request is in
+--- flight, "rejected" when the API threw, "cooldown" when suppressed by
+--- REQUEST_FAIL_COOLDOWN, and nil when skipped for deterministic reasons
+--- (no goal, short hop, same-goal dedupe) — callers use it so retry
+--- budgets count real attempts, not suppressed re-asks.
 local function request_path(rec)
   local nav = rec.nav
   local entity = rec.entity
@@ -275,11 +313,17 @@ local function request_path(rec)
   if nav.path_goal and Util.distance_sq(nav.path_goal, nav.goal) < min_dist_sq then
     return
   end
+  --- An API rejection won't fix itself next tick: callers re-ask on their
+  --- own cadence (consumer re-orders, stall watchdog) and each failure
+  --- would log again. Cool down; straight-line autopilot keeps walking.
+  local failed_at = api_fail_map()[entity.unit_number]
+  if failed_at and (game.tick - failed_at) < REQUEST_FAIL_COOLDOWN then
+    return "cooldown"
+  end
   if nav.request_id then
     Pathing.take_request(nav.request_id)
     nav.request_id = nil
   end
-  nav.path_goal = {x = nav.goal.x, y = nav.goal.y}
   local start, bounding_box, mask = path_origin(rec)
   local ok, request_id = pcall(function()
     return entity.surface.request_path {
@@ -296,9 +340,25 @@ local function request_path(rec)
   if ok and request_id then
     nav.request_id = request_id
     nav.request_since = game.tick
+    api_fail_map()[entity.unit_number] = nil
+    --- Dedupe marker rides only on an issued request: a rejected call
+    --- leaves path_goal nil so post-cooldown re-asks aren't blocked by
+    --- a request that never existed.
+    nav.path_goal = {x = nav.goal.x, y = nav.goal.y}
     track_request(request_id, opts.request_tag or entity.unit_number, nav.purpose or "command")
+    return "issued"
   elseif not ok then
-    log("lib-spidertron-pathing: request_path failed: " .. tostring(request_id))
+    local fails = api_fail_map()
+    fails[entity.unit_number] = game.tick
+    --- Rejections are rare; prune stale entries while we're here so the
+    --- map doesn't accumulate dead unit_numbers forever.
+    for unit, at in pairs(fails) do
+      if game.tick - at >= REQUEST_FAIL_COOLDOWN then
+        fails[unit] = nil
+      end
+    end
+    log_request_failure(request_id)
+    return "rejected"
   end
 end
 
@@ -366,17 +426,24 @@ function Pathing.order_move(rec, goal, opts)
     return
   end
   local o = resolve_opts(opts)
-  --- A superseding order invalidates any in-flight request for the old goal.
-  local old_nav = rec.nav
-  if old_nav and old_nav.request_id then
-    Pathing.take_request(old_nav.request_id)
-  end
   --- A goal sitting on water is unreachable: snap it to the nearest shore
   --- (patrol/engage points, stray remote clicks) instead of stalling.
   local snapped = o.snap_to_land and snap_goal(entity, goal) or goal
+  --- A same-goal re-order keeps its in-flight request: orphaning it and
+  --- re-issuing on every cadence tick churns the pathfinder (the dedupe
+  --- marker dies with the rebuilt nav). A genuinely different goal
+  --- orphans the stale request as before.
+  local old_nav = rec.nav
+  local carry = old_nav and old_nav.request_id
+    and Util.distance_sq(snapped, old_nav.goal) < (o.min_path_dist_sq or MIN_PATH_DIST_SQ)
+  if old_nav and old_nav.request_id and not carry then
+    Pathing.take_request(old_nav.request_id)
+  end
   rec.nav = {
     goal = {x = snapped.x, y = snapped.y},
-    request_id = nil,
+    request_id = carry and old_nav.request_id,
+    request_since = carry and old_nav.request_since,
+    path_goal = carry and old_nav.path_goal,
     waypoints = nil,
     wp_index = nil,
     stall_since = nil,
@@ -548,6 +615,17 @@ function Pathing.on_path_finished(rec, event)
   end
 end
 
+--- Terminal give-up once the repath budget is spent: straight-line
+--- fallback beats freezing — the autopilot straddles what it can — but
+--- only for goals that need arrival. Skipped purposes (patrol by
+--- default) get dead-marked and skipped.
+local function give_up(entity, nav)
+  if not nav.opts.skip_straightline_fallback[nav.purpose] then
+    set_autopilot(entity, nav, nav.goal)
+  end
+  nav.failed = true
+end
+
 --- Per-call-site stall watchdog. If speed ~0 while far from goal for
 --- N ticks, bump waypoint or re-request path (max ~3 repaths, then give up
 --- and let vanilla autopilot grind). Must be cheap: runs every ~20 ticks
@@ -588,13 +666,31 @@ function Pathing.tick(rec)
     nav.stuck_pos = {x = entity.position.x, y = entity.position.y}
     nav.stuck_tick = now
     if moved < STUCK_DIST_SQ and not nav.failed and not Pathing.arrived(rec) then
-      set_autopilot(entity, nav, nil)
       nav.origin_idx = 0
       nav.path_goal = nil
-      request_path(rec)
-      if nav.request_id then
+      --- Same outcome accounting as the stall path: anything but a
+      --- cooldown suppression spends one shared repath unit. Rejections
+      --- prove the API is dead; issued-but-lost requests and
+      --- deterministic skips are also failed interventions — any of
+      --- them looping free here (the stall path below early-returns
+      --- while the spider creeps over STALL_SPEED) never terminates.
+      if request_path(rec) ~= "cooldown" then
+        nav.repath_count = (nav.repath_count or 0) + 1
+        if nav.repath_count > MAX_REPATHS then
+          give_up(entity, nav)
+          return
+        end
+        if nav.request_id then
+          --- A request is in flight: drop whatever the autopilot was
+          --- doing and wait for the refined route.
+          set_autopilot(entity, nav, nil)
+        end
+        --- This counted outcome was the tick's one budget spend —
+        --- falling through would let the stall path charge it again.
         return
       end
+      --- "cooldown": suppressed, no spend — keep the straight-line
+      --- autopilot and fall through to settle/stall handling.
     end
   elseif not nav.stuck_pos then
     nav.stuck_pos = {x = entity.position.x, y = entity.position.y}
@@ -647,21 +743,24 @@ function Pathing.tick(rec)
   end
 
   --- Out of waypoints (or none yet): re-request the path a few times, then
-  --- give up — never straight-line the goal.
-  nav.repath_count = (nav.repath_count or 0) + 1
-  if nav.repath_count <= MAX_REPATHS then
-    nav.retry_count = 0
-    nav.origin_idx = 0
-    nav.path_goal = nil --- re-request must bypass the same-goal dedupe
-    request_path(rec)
-  else
-    --- Same rule: straight-line fallback beats freezing — the autopilot
-    --- straddles what it can — but only for goals that need arrival.
-    --- Skipped purposes (patrol by default) get dead-marked and skipped.
-    if not nav.opts.skip_straightline_fallback[nav.purpose] then
-      set_autopilot(entity, nav, nav.goal)
+  --- give up — never straight-line the goal. Dead records stop here: a
+  --- failed nav never spends another API call.
+  if nav.failed then
+    return
+  end
+  nav.retry_count = 0
+  nav.origin_idx = 0
+  nav.path_goal = nil --- re-request must bypass the same-goal dedupe
+  --- Outcome-based like the position watchdog: the call is classified
+  --- first, then the budget spends on real outcomes only — issue,
+  --- rejection, deterministic skip. A cooldown-suppressed call is no
+  --- attempt, and give-up can only be triggered by an outcome, never by
+  --- the counter crossing MAX on a suppressed or unmade call.
+  if request_path(rec) ~= "cooldown" then
+    nav.repath_count = (nav.repath_count or 0) + 1
+    if nav.repath_count > MAX_REPATHS then
+      give_up(entity, nav)
     end
-    nav.failed = true
   end
 end
 
