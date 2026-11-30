@@ -258,12 +258,18 @@ end
 --- FAIL_LOG_INTERVAL: the large_entity incident flooded factorio-current.log
 --- at ~2/s forever. Runtime-only diagnostics, stays out of storage.
 local fail_log_at = {}
---- API-failure health is global, not per-record: request_path throws on
---- argument validation, which is identical for every caller, so a throw
---- means the lib's call shape is broken for everyone. Kept at module
---- scope so no nav lifecycle (order_move rebuild, reset, cancel) can
---- wipe it — a reset+reorder loop must still respect the cooldown.
-local api_failed_at = nil
+--- API-failure health lives in storage keyed by unit_number: storage is
+--- the only deterministic state (save/load and MP joining clients share
+--- it) — a module local would let a joining client disagree on whether
+--- to call request_path and desync. Per-entity, not global: consumers
+--- pass their own collision_mask, so a throw can be one caller's bad
+--- args — a global window would let one bad record starve the fleet.
+--- No nav lifecycle (order_move rebuild, reset, cancel) can wipe it.
+local function api_fail_map()
+  local s = lib_storage()
+  s.api_fail = s.api_fail or {}
+  return s.api_fail
+end
 local function log_request_failure(err)
   local reason = tostring(err)
   local now = game.tick
@@ -310,7 +316,8 @@ local function request_path(rec)
   --- An API rejection won't fix itself next tick: callers re-ask on their
   --- own cadence (consumer re-orders, stall watchdog) and each failure
   --- would log again. Cool down; straight-line autopilot keeps walking.
-  if api_failed_at and (game.tick - api_failed_at) < REQUEST_FAIL_COOLDOWN then
+  local failed_at = api_fail_map()[entity.unit_number]
+  if failed_at and (game.tick - failed_at) < REQUEST_FAIL_COOLDOWN then
     return "cooldown"
   end
   if nav.request_id then
@@ -333,7 +340,7 @@ local function request_path(rec)
   if ok and request_id then
     nav.request_id = request_id
     nav.request_since = game.tick
-    api_failed_at = nil
+    api_fail_map()[entity.unit_number] = nil
     --- Dedupe marker rides only on an issued request: a rejected call
     --- leaves path_goal nil so post-cooldown re-asks aren't blocked by
     --- a request that never existed.
@@ -341,7 +348,15 @@ local function request_path(rec)
     track_request(request_id, opts.request_tag or entity.unit_number, nav.purpose or "command")
     return "issued"
   elseif not ok then
-    api_failed_at = game.tick
+    local fails = api_fail_map()
+    fails[entity.unit_number] = game.tick
+    --- Rejections are rare; prune stale entries while we're here so the
+    --- map doesn't accumulate dead unit_numbers forever.
+    for unit, at in pairs(fails) do
+      if game.tick - at >= REQUEST_FAIL_COOLDOWN then
+        fails[unit] = nil
+      end
+    end
     log_request_failure(request_id)
     return "rejected"
   end
@@ -411,17 +426,24 @@ function Pathing.order_move(rec, goal, opts)
     return
   end
   local o = resolve_opts(opts)
-  --- A superseding order invalidates any in-flight request for the old goal.
-  local old_nav = rec.nav
-  if old_nav and old_nav.request_id then
-    Pathing.take_request(old_nav.request_id)
-  end
   --- A goal sitting on water is unreachable: snap it to the nearest shore
   --- (patrol/engage points, stray remote clicks) instead of stalling.
   local snapped = o.snap_to_land and snap_goal(entity, goal) or goal
+  --- A same-goal re-order keeps its in-flight request: orphaning it and
+  --- re-issuing on every cadence tick churns the pathfinder (the dedupe
+  --- marker dies with the rebuilt nav). A genuinely different goal
+  --- orphans the stale request as before.
+  local old_nav = rec.nav
+  local carry = old_nav and old_nav.request_id
+    and Util.distance_sq(snapped, old_nav.goal) < (o.min_path_dist_sq or MIN_PATH_DIST_SQ)
+  if old_nav and old_nav.request_id and not carry then
+    Pathing.take_request(old_nav.request_id)
+  end
   rec.nav = {
     goal = {x = snapped.x, y = snapped.y},
-    request_id = nil,
+    request_id = carry and old_nav.request_id,
+    request_since = carry and old_nav.request_since,
+    path_goal = carry and old_nav.path_goal,
     waypoints = nil,
     wp_index = nil,
     stall_since = nil,
