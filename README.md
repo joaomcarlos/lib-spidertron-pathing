@@ -38,8 +38,6 @@ Pathing.order_move(rec, {x = 100, y = -40}, {
   snap_to_land = true,                   -- default true: water goals snap to
                                          --   nearest shore within 32 tiles
   min_path_dist_sq = 400,                -- below this, skip the path request
-  skip_straightline_fallback = {"patrol"}, -- purposes that never straight-line
-                                         --   on failure (set or array)
   request_tag = rec_key,                 -- stored in the request map; returned
                                          --   by take_request (default:
                                          --   entity.unit_number)

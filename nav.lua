@@ -81,8 +81,6 @@ local SPIDER_PATH_MASK = {
   consider_tile_transitions = true,
 }
 
-local DEFAULT_SKIP_FALLBACK = {patrol = true}
-
 --- Legs of a spider vehicle, nil for non-spider callers (the API errors
 --- off SpiderVehicle — a documented failure mode, not defensive niling).
 local function spider_legs(entity)
@@ -98,7 +96,8 @@ end
 --- tiles-only/transition flags from SPIDER_PATH_MASK. A leg that already
 --- collides with `player`-layer tiles gets an empty mask instead: no
 --- layers set means it collides with nothing, so the pathfinder
---- straight-lines — a usable route beats none. (The 1.1-era
+--- straight-lines — on_path_finished rejects any returned route that
+--- crosses a `player`-layer blocked tile. (The 1.1-era
 --- `large_entity` layer SE used for this is not registered in 2.x;
 --- request_path rejects unknown layer names.)
 local function leg_path_mask(leg)
@@ -213,20 +212,11 @@ local function resolve_opts(opts)
     opts = {purpose = opts}
   end
   opts = opts or {}
-  local skip = opts.skip_straightline_fallback or DEFAULT_SKIP_FALLBACK
-  if skip[1] ~= nil then
-    local set = {}
-    for _, p in ipairs(skip) do
-      set[p] = true
-    end
-    skip = set
-  end
   return {
     purpose = opts.purpose,
     collision_mask = opts.collision_mask or SPIDER_PATH_MASK,
     snap_to_land = opts.snap_to_land ~= false,
     min_path_dist_sq = opts.min_path_dist_sq or MIN_PATH_DIST_SQ,
-    skip_straightline_fallback = skip,
     request_tag = opts.request_tag,
     speed_fn = opts.speed_fn,
     stop_fn = opts.stop_fn,
@@ -416,8 +406,7 @@ end
 ---@param goal MapPosition
 ---@param opts table|string?  {purpose=string, collision_mask=table
 ---       (default SPIDER_PATH_MASK), snap_to_land=bool (default true),
----       min_path_dist_sq=n, skip_straightline_fallback=set|array
----       (default {"patrol"}), request_tag=any (default unit_number),
+---       min_path_dist_sq=n, request_tag=any (default unit_number),
 ---       speed_fn=fun(entity)->n, stop_fn=fun(entity)};
 ---       a bare string is treated as {purpose = string}
 function Pathing.order_move(rec, goal, opts)
@@ -462,10 +451,12 @@ function Pathing.order_move(rec, goal, opts)
   --- Even a torso wedged on blocked terrain still gets a request: the
   --- entity origin fails but leg origins straddle what blocks the body.
   --- This goal just failed for someone: don't burn another request on it —
-  --- straight-line there (empty-path rate was ~5/s of retry spam).
+  --- park and flag failed (empty-path rate was ~5/s of retry spam).
   if goal_blacklisted(entity, snapped) then
-    set_autopilot(entity, nav, snapped)
     nav.failed = true
+    pcall(function()
+      stop_entity(entity, nav.opts)
+    end)
     return
   end
   request_path(rec)
@@ -474,6 +465,18 @@ function Pathing.order_move(rec, goal, opts)
   if not nav.request_id then
     set_autopilot(entity, nav, snapped)
   end
+end
+
+--- Terminal give-up once the request/repath budget is spent: park the
+--- entity and flag the nav failed. Straight-lining the autopilot at an
+--- unreachable goal just presses the spider against water or cliffs
+--- forever — the consumer sees nav.failed and decides what to do next.
+local function give_up(entity, nav)
+  set_autopilot(entity, nav, nil)
+  pcall(function()
+    stop_entity(entity, nav.opts)
+  end)
+  nav.failed = true
 end
 
 --- Feed a finished path to the owning record: convert path nodes into
@@ -520,7 +523,6 @@ function Pathing.on_path_finished(rec, event)
       return
     end
   end
-  local opts = nav.opts or {}
   local path = event.path
 
   if event.try_again_later then
@@ -537,7 +539,20 @@ function Pathing.on_path_finished(rec, event)
     end
     return
   end
-  if not path or #path == 0 then
+  --- A leg-origin request runs with an empty collision mask, so its "path"
+  --- can be a straight line across water or lava. Any node sitting on a
+  --- `player`-layer blocked tile is unwalkable for the torso — count the
+  --- whole route as no path and let the retry/fail flow below run.
+  local path_blocked = false
+  if path then
+    for _, node in pairs(path) do
+      if node.position and Util.is_blocked(entity.surface, node.position) then
+        path_blocked = true
+        break
+      end
+    end
+  end
+  if not path or #path == 0 or path_blocked then
     --- Rate-limited diagnostic: position+surface pinpoints the failing
     --- area without flooding the log at ~5/sec.
     if game.tick % 600 == 0 then
@@ -556,15 +571,11 @@ function Pathing.on_path_finished(rec, event)
       nav.path_goal = nil --- retry must bypass the same-goal dedupe
       request_path(rec)
     else
-      --- No passable route exists. Goals whose purpose is in the
-      --- skip_straightline_fallback set (patrol by default: the ring point
-      --- is dead-marked and skipped anyway) don't get the fallback — only
-      --- purposes that need arrival (mission, resupply, command) do.
+      --- No passable route exists. Blacklist the goal so the next spider
+      --- doesn't burn a request on it, then park — the consumer sees
+      --- nav.failed and decides what to do next.
       blacklist_map()[goal_key(entity.surface.index, nav.goal)] = game.tick
-      if not opts.skip_straightline_fallback[nav.purpose] then
-        set_autopilot(entity, nav, nav.goal)
-      end
-      nav.failed = true
+      give_up(entity, nav)
     end
     return
   end
@@ -613,17 +624,6 @@ function Pathing.on_path_finished(rec, event)
   if nav.wp_index <= #wps then
     feed_waypoints(entity, nav)
   end
-end
-
---- Terminal give-up once the repath budget is spent: straight-line
---- fallback beats freezing — the autopilot straddles what it can — but
---- only for goals that need arrival. Skipped purposes (patrol by
---- default) get dead-marked and skipped.
-local function give_up(entity, nav)
-  if not nav.opts.skip_straightline_fallback[nav.purpose] then
-    set_autopilot(entity, nav, nav.goal)
-  end
-  nav.failed = true
 end
 
 --- Per-call-site stall watchdog. If speed ~0 while far from goal for

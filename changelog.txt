@@ -1,4 +1,17 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.1.4
+Date: 2026-12-01
+  Bugfixes:
+    - Unreachable goals no longer leave the spider pressing the waterline:
+      a terminal path failure (no route, exhausted retry budget, or a
+      blacklisted goal) now clears the autopilot, stops the spider and
+      flags the nav as failed, so the caller can pick another goal
+      instead of the autopilot grinding against the shore forever.
+    - Finished paths that cross a `player`-layer blocked tile are treated
+      as no path: a leg-origin request runs with an empty collision mask
+      and could return a straight line across water as if it were a real
+      route.
+---------------------------------------------------------------------------------------------------
 Version: 0.1.3
 Date: 2026-11-29
   Bugfixes:
