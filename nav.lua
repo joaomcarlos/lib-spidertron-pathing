@@ -725,7 +725,6 @@ function Pathing.tick(rec)
     return
   end
 
-  local now = game.tick
   nav.stall_since = nav.stall_since or now
   if now - nav.stall_since < STALL_TICKS then
     return
