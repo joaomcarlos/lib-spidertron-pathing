@@ -793,22 +793,19 @@ function Pathing.externally_driven(rec)
     nav.ext_since = nil
     return false --- nothing driving it
   end
-  local function same(p)
-    return p and math.abs(p.x - dest.x) < 0.75 and math.abs(p.y - dest.y) < 0.75
-  end
   local external
   if not nav.goal then
     external = true --- destination exists but we never ordered one
   elseif nav.waypoints then
     external = true
     for i = nav.wp_index or 1, #nav.waypoints do
-      if same(nav.waypoints[i]) then
+      if same_pos(nav.waypoints[i], dest) then
         external = false --- walking one of our refined nodes
         break
       end
     end
   else
-    external = not same(nav.goal)
+    external = not same_pos(nav.goal, dest)
   end
   if not external then
     nav.ext_since = nil
