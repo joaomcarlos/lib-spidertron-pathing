@@ -1,4 +1,11 @@
 ---------------------------------------------------------------------------------------------------
+Version: 0.1.5
+Date: 2026-12-17
+  Changes:
+    - Removed a shadowed tick-time local in `Pathing.tick` and reused the
+      shared `same_pos` helper in `Pathing.externally_driven`; no behavior
+      change.
+---------------------------------------------------------------------------------------------------
 Version: 0.1.4
 Date: 2026-12-01
   Bugfixes:
