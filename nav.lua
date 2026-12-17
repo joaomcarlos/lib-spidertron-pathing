@@ -588,27 +588,12 @@ function Pathing.on_path_finished(rec, event)
   local MIN_NODE_GAP_SQ = 100
   local wps = {}
   local last = entity.position
-  local raw = {}
-  for _, node in pairs(path) do
-    if node.position then
-      raw[#raw + 1] = {x = node.position.x, y = node.position.y}
+  for i, node in ipairs(path) do
+    local pos = node.position
+    if i == #path or Util.distance_sq(last, pos) >= MIN_NODE_GAP_SQ then
+      wps[#wps + 1] = {x = pos.x, y = pos.y}
+      last = pos
     end
-  end
-  for i, node in ipairs(raw) do
-    if i == #raw or Util.distance_sq(last, node) >= MIN_NODE_GAP_SQ then
-      wps[#wps + 1] = node
-      last = node
-    end
-  end
-  if #wps == 0 then
-    nav.retry_count = (nav.retry_count or 0) + 1
-    if nav.retry_count <= MAX_RETRIES then
-      nav.path_goal = nil
-      request_path(rec)
-    else
-      nav.failed = true
-    end
-    return
   end
   --- The pathfinder only gets within `radius` of the goal; append the exact
   --- goal so the final leg doesn't stop short.
