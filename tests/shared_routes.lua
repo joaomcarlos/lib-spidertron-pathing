@@ -116,4 +116,17 @@ P.order_move(survivor, pos(700))
 dead.entity.valid = false
 P.tick(survivor)
 assert(survivor.nav.request_id and not survivor.nav.share_wait)
+
+storage = {}
+game.tick = 100000
+local array_goal = spider(0)
+P.order_move(array_goal, {200, 0}, {share_path = false})
+assert(array_goal.nav.goal.x == 200 and array_goal.nav.goal.y == 0)
+P.append_goal(array_goal, {300, 10})
+assert(array_goal.nav.goal.x == 300 and array_goal.nav.goal.y == 10)
+local mutable = {x = 400, y = 20}
+P.append_goal(array_goal, mutable)
+mutable.x = 999
+assert(array_goal.nav.goal.x == 400 and array_goal.nav.waypoints[#array_goal.nav.waypoints].x == 400)
+
 print("shared routes passed")

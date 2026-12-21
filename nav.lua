@@ -177,6 +177,10 @@ local function same_pos(a, b)
   return a and b and math.abs(a.x - b.x) < 0.75 and math.abs(a.y - b.y) < 0.75
 end
 
+local function copy_position(pos)
+  return {x = pos.x or pos[1], y = pos.y or pos[2]}
+end
+
 --- autopilot_destination write that records what we set in nav.dest_set
 --- ({x,y}, or false for a clear). on_path_finished compares the live
 --- destination against this to catch a player or another mod taking over
@@ -602,6 +606,7 @@ function Pathing.order_move(rec, goal, opts)
     return
   end
   local o = resolve_opts(opts)
+  goal = copy_position(goal)
   --- A goal sitting on water is unreachable: snap it to the nearest shore
   --- (patrol/engage points, stray remote clicks) instead of stalling.
   local snapped = o.snap_to_land and snap_goal(entity, goal) or goal
@@ -1159,6 +1164,7 @@ function Pathing.append_goal(rec, position)
   if not nav then
     return
   end
+  position = copy_position(position)
   if nav.share_owner then
     release_shared_owner(nav)
   end
