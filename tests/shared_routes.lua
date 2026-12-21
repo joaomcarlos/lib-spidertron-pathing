@@ -7,7 +7,7 @@ local goal = pos(200)
 local function spider(x, y)
   units = units + 1
   local surface = {
-    index = 1, get_tile = function() return nil end,
+    index = 1, name = "nauvis", get_tile = function() return nil end,
     request_path = function(args)
       requests[#requests + 1] = args
       return #requests
@@ -141,5 +141,16 @@ game.tick = 104200
 assert(P.externally_driven(foreign))
 game.tick = 107102
 assert(not P.externally_driven(foreign))
+
+storage = {}
+game.tick = 120001
+local diag = spider(0)
+P.order_move(diag, pos(500), {share_path = false})
+local logs = {}
+local old_log = log
+log = function(msg) logs[#logs + 1] = msg end
+finish(diag, {})
+log = old_log
+assert(#logs == 1 and logs[1]:find("pos=", 1, true))
 
 print("shared routes passed")

@@ -330,6 +330,7 @@ end
 --- FAIL_LOG_INTERVAL: the large_entity incident flooded factorio-current.log
 --- at ~2/s forever. Runtime-only diagnostics, stays out of storage.
 local fail_log_at = {}
+local empty_path_log_at = nil
 --- API-failure health lives in storage keyed by unit_number: storage is
 --- the only deterministic state (save/load and MP joining clients share
 --- it) — a module local would let a joining client disagree on whether
@@ -785,8 +786,11 @@ function Pathing.on_path_finished(rec, event)
     end
     --- Rate-limited diagnostic: position+surface pinpoints the failing
     --- area without flooding the log at ~5/sec.
-    if game.tick % 600 == 0 then
-      log("lib-spidertron-pathing: path empty on " .. entity.surface.name .. " goal=" .. math.floor(nav.goal.x) .. "," .. math.floor(nav.goal.y))
+    if not empty_path_log_at or (game.tick - empty_path_log_at) >= 600 then
+      empty_path_log_at = game.tick
+      log("lib-spidertron-pathing: path empty on " .. entity.surface.name
+        .. " goal=" .. math.floor(nav.goal.x) .. "," .. math.floor(nav.goal.y)
+        .. " pos=" .. math.floor(entity.position.x) .. "," .. math.floor(entity.position.y))
     end
     --- Torso origin failed: retry from the next odd leg — legs straddle
     --- obstacles that wedge the body. Only when every leg has failed does
