@@ -1,9 +1,9 @@
 # lib-spidertron-pathing
 
 Shared spider-vehicle pathing and movement execution for Factorio 2.1:
-vanilla autopilot kick for instant response, then async
-`surface.request_path` refinement so routes go around impassable tiles
-(water, lava, oceans) instead of pushing into them. Includes waypoint
+async `surface.request_path` routing so paths go around impassable tiles
+(water, lava, oceans) instead of pushing into them, with vanilla autopilot
+as the fallback for short hops and rejected requests. Includes waypoint
 thinning and queueing, a stall watchdog, and a goal blacklist.
 
 This is a **library mod**: it ships no `control.lua` and registers no

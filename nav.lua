@@ -1,9 +1,9 @@
 --- CONTRACT
 --- Pathfinding and movement execution for one vehicle record.
---- Goals: the entity starts moving immediately (vanilla autopilot), then the
---- route is refined async via surface.request_path so it routes around
---- impassable tiles instead of pushing into them; when the entity's own
---- position is wedged the request retries from odd-indexed leg origins
+--- Goals: the entity waits for an async surface.request_path route so it
+--- routes around impassable tiles instead of pushing into them. Short hops
+--- and rejected requests fall back to vanilla autopilot. When the entity's
+--- own position is wedged the request retries from odd-indexed leg origins
 --- with each leg's collision mask. Stalls are detected and re-paths
 --- issued.
 ---
@@ -360,8 +360,8 @@ end
 --- it. Any previous pending request is un-tracked first so at most one
 --- request per record is live: stale completions then die inside
 --- Pathing.take_request. An API rejection rate-limits its log line and
---- cools down re-requests (REQUEST_FAIL_COOLDOWN); vanilla autopilot is
---- already walking to nav.goal. Returns "issued" when a request is in
+--- cools down re-requests (REQUEST_FAIL_COOLDOWN); callers may straight-line
+--- only when no request is in flight. Returns "issued" when a request is in
 --- flight, "rejected" when the API threw, "cooldown" when suppressed by
 --- REQUEST_FAIL_COOLDOWN, and nil when skipped for deterministic reasons
 --- (no goal, short hop, same-goal dedupe) — callers use it so retry
@@ -860,9 +860,9 @@ function Pathing.on_path_finished(rec, event)
 end
 
 --- Per-call-site stall watchdog. If speed ~0 while far from goal for
---- N ticks, bump waypoint or re-request path (max ~3 repaths, then give up
---- and let vanilla autopilot grind). Must be cheap: runs every ~20 ticks
---- per entity.
+--- N ticks, bump waypoint or re-request path (max ~3 repaths, then park the
+--- entity failed and let the consumer choose another goal). Must be cheap:
+--- runs every ~20 ticks per entity.
 function Pathing.tick(rec)
   local nav = rec.nav
   if not (nav and nav.goal) then
