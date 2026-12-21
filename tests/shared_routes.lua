@@ -129,4 +129,17 @@ P.append_goal(array_goal, mutable)
 mutable.x = 999
 assert(array_goal.nav.goal.x == 400 and array_goal.nav.waypoints[#array_goal.nav.waypoints].x == 400)
 
+local foreign = spider(0)
+foreign.nav = {}
+foreign.entity.autopilot_destination = pos(-30)
+game.tick = 100001
+assert(P.externally_driven(foreign))
+game.tick = 103501
+foreign.entity.autopilot_destination = pos(-40)
+assert(P.externally_driven(foreign))
+game.tick = 104200
+assert(P.externally_driven(foreign))
+game.tick = 107102
+assert(not P.externally_driven(foreign))
+
 print("shared routes passed")

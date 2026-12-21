@@ -1045,6 +1045,7 @@ function Pathing.externally_driven(rec)
   end)
   if not ok2 or not dest then
     nav.ext_since = nil
+    nav.ext_dest = nil
     return false --- nothing driving it
   end
   local external
@@ -1063,12 +1064,18 @@ function Pathing.externally_driven(rec)
   end
   if not external then
     nav.ext_since = nil
+    nav.ext_dest = nil
     return false
   end
   --- Grace release: a stale destination held for a while lets the consumer
   --- take over (order_move clears it anyway). Live user routes keep
-  --- changing their destination, which resets the clock implicitly.
-  nav.ext_since = nav.ext_since or game.tick
+  --- changing their destination, which resets the clock.
+  if not same_pos(dest, nav.ext_dest) then
+    nav.ext_dest = {x = dest.x, y = dest.y}
+    nav.ext_since = game.tick
+  else
+    nav.ext_since = nav.ext_since or game.tick
+  end
   return (game.tick - nav.ext_since) <= EXTERNAL_GRACE
 end
 
