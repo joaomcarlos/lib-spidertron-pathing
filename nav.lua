@@ -35,6 +35,10 @@ local GOAL_BLACKLIST_TTL = 18000 --- ~5min: must outlast a fallback round-trip o
 local GOAL_KEY_Q = 8            --- goal positions quantized to 8-tile cells
 local STUCK_TICKS = 180         --- ~3s window for the position watchdog
 local STUCK_DIST_SQ = 2.25      --- moved <1.5 tiles inside the window = stuck
+local SHARE_JOIN_RADIUS = 64    --- join only when the shared path passes within ~64 tiles
+local SHARE_TTL = 1200          --- ~20s: a completed shared route serves late followers
+local SHARE_PENDING_TIMEOUT = REQUEST_TIMEOUT + 120 --- leader lost: followers take over
+local SHARE_PRUNE_INTERVAL = 300 --- ticks between sweeping expired shared routes
 
 --- Lib-owned persistent state, namespaced so consumers' storage keys stay
 --- untouched. Both tables are created lazily — the lib owns no lifecycle,
@@ -217,10 +221,84 @@ local function resolve_opts(opts)
     collision_mask = opts.collision_mask or SPIDER_PATH_MASK,
     snap_to_land = opts.snap_to_land ~= false,
     min_path_dist_sq = opts.min_path_dist_sq or MIN_PATH_DIST_SQ,
+    share_path = opts.share_path ~= false,
     request_tag = opts.request_tag,
     speed_fn = opts.speed_fn,
     stop_fn = opts.stop_fn,
   }
+end
+
+--- Shared routes: several records ordered to the same destination share one
+--- path request. The first requester (owner) paths to the goal; once that
+--- finishes its thinned waypoints become the canonical route. Followers wait
+--- for the owner instead of queuing their own full request, then either join
+--- the route directly (short hop) or request a path only to the closest
+--- waypoint on it (within SHARE_JOIN_RADIUS) and splice the remaining
+--- canonical suffix behind that meeting point. Keep expiry in storage so
+--- joining clients make the same decisions as clients already playing.
+local function shared_map()
+  local s = lib_storage()
+  s.shared = s.shared or {}
+  return s.shared
+end
+
+local function mask_key(mask)
+  local parts = {}
+  for k, v in pairs(mask or {}) do
+    if k ~= "layers" then
+      parts[#parts + 1] = tostring(k) .. "=" .. tostring(v)
+    end
+  end
+  table.sort(parts)
+  local layers = {}
+  for k, v in pairs((mask and mask.layers) or {}) do
+    if v then
+      layers[#layers + 1] = tostring(k)
+    end
+  end
+  table.sort(layers)
+  return table.concat(parts, ",") .. "|layers=" .. table.concat(layers, ",")
+end
+
+local DEFAULT_MASK_KEY = mask_key(SPIDER_PATH_MASK)
+
+local function shared_key(entity, goal, opts)
+  local mask = opts.collision_mask == SPIDER_PATH_MASK and DEFAULT_MASK_KEY
+    or mask_key(opts.collision_mask)
+  return table.concat({entity.surface.index, entity.force.index, entity.name,
+    goal.x, goal.y, mask}, "|")
+end
+
+local function expired(group, now)
+  if group.waypoints then
+    return now - group.ready_at > SHARE_TTL
+  end
+  return not group.leader.valid or now - group.since > SHARE_PENDING_TIMEOUT
+end
+
+local function shared_route(key)
+  local groups = shared_map()
+  local s = lib_storage()
+  local now = game.tick
+  if not s.next_prune or now >= s.next_prune then
+    s.next_prune = now + SHARE_PRUNE_INTERVAL
+    for k, group in pairs(groups) do
+      if expired(group, now) then groups[k] = nil end
+    end
+  end
+  local group = groups[key]
+  if group and expired(group, now) then
+    groups[key] = nil
+    return nil
+  end
+  return group
+end
+
+local function release_shared_owner(nav)
+  if nav.share_owner and shared_map()[nav.share_key] == nav.share_owner then
+    shared_map()[nav.share_key] = nil
+  end
+  nav.share_owner = nil
 end
 
 --- Resolve a finished path request id to its owner ({tag, purpose}).
@@ -283,24 +361,25 @@ end
 --- REQUEST_FAIL_COOLDOWN, and nil when skipped for deterministic reasons
 --- (no goal, short hop, same-goal dedupe) — callers use it so retry
 --- budgets count real attempts, not suppressed re-asks.
-local function request_path(rec)
+local function request_path(rec, target)
   local nav = rec.nav
   local entity = rec.entity
   if not (nav and nav.goal and entity and entity.valid) then
     return
   end
+  target = target or nav.goal
   local opts = nav.opts or {}
   local min_dist_sq = opts.min_path_dist_sq or MIN_PATH_DIST_SQ
   --- Short hops gain nothing from pathfinding; keep the request budget for
   --- the long water/cliff detours that actually need it.
-  if Util.distance_sq(entity.position, nav.goal) < min_dist_sq then
+  if Util.distance_sq(entity.position, target) < min_dist_sq then
     return
   end
   --- Combat orbit/evade updates shift the goal a few tiles every 20 ticks;
   --- don't churn the pathfinder for them. When the goal barely moved and a
   --- request is already in flight, keep waiting for it — orphaning it and
   --- refusing to re-request left spiders standing forever.
-  if nav.path_goal and Util.distance_sq(nav.path_goal, nav.goal) < min_dist_sq then
+  if nav.path_goal and Util.distance_sq(nav.path_goal, target) < min_dist_sq then
     return
   end
   --- An API rejection won't fix itself next tick: callers re-ask on their
@@ -308,6 +387,9 @@ local function request_path(rec)
   --- would log again. Cool down; straight-line autopilot keeps walking.
   local failed_at = api_fail_map()[entity.unit_number]
   if failed_at and (game.tick - failed_at) < REQUEST_FAIL_COOLDOWN then
+    if nav.share_owner then
+      release_shared_owner(nav)
+    end
     return "cooldown"
   end
   if nav.request_id then
@@ -320,7 +402,7 @@ local function request_path(rec)
       bounding_box = bounding_box,
       collision_mask = mask,
       start = start,
-      goal = nav.goal,
+      goal = target,
       force = entity.force,
       --- Without this the requester's own box blocks the start position:
       --- every path comes back empty.
@@ -334,8 +416,9 @@ local function request_path(rec)
     --- Dedupe marker rides only on an issued request: a rejected call
     --- leaves path_goal nil so post-cooldown re-asks aren't blocked by
     --- a request that never existed.
-    nav.path_goal = {x = nav.goal.x, y = nav.goal.y}
+    nav.path_goal = {x = target.x, y = target.y}
     track_request(request_id, opts.request_tag or entity.unit_number, nav.purpose or "command")
+    if nav.share_owner then nav.share_owner.since = game.tick end
     return "issued"
   elseif not ok then
     local fails = api_fail_map()
@@ -347,8 +430,13 @@ local function request_path(rec)
         fails[unit] = nil
       end
     end
+    if nav.share_owner then
+      release_shared_owner(nav)
+    end
     log_request_failure(request_id)
     return "rejected"
+  elseif nav.share_owner then
+    release_shared_owner(nav)
   end
 end
 
@@ -393,10 +481,107 @@ local function feed_waypoints(entity, nav)
   end
 end
 
+--- Install a route and clear all share bookkeeping.
+local function apply_waypoints(rec, wps)
+  local nav = rec.nav
+  local entity = rec.entity
+  nav.waypoints = wps
+  nav.wp_index = 1
+  nav.stall_since = nil
+  nav.retry_count = 0
+  nav.origin_idx = 0
+  nav.busy_retries = nil
+  nav.path_goal = nil
+  nav.share_key = nil
+  nav.share_owner = nil
+  nav.share_wait = nil
+  nav.share_join = nil
+  sync_wp_index(entity, nav)
+  if nav.wp_index <= #wps then
+    feed_waypoints(entity, nav)
+  end
+end
+
+--- Extend the private connector without modifying the cached route.
+local function merge_shared_route(wps, group, join_index, target)
+  if #wps == 0 or Util.distance_sq(wps[#wps], target) > 0.25 then
+    wps[#wps + 1] = {x = target.x, y = target.y}
+  end
+  local route = group.waypoints
+  for i = join_index + 1, #route do
+    wps[#wps + 1] = {x = route[i].x, y = route[i].y}
+  end
+  return wps
+end
+
+--- Join a completed shared route at the closest route waypoint to this
+--- entity's position (ties resolve to the node further downstream, less route
+--- left to walk), and only accept candidates within SHARE_JOIN_RADIUS. A
+--- short hop to the meeting point skips pathfinding; otherwise request a
+--- path only to the meeting point and merge the rest of the canonical route
+--- on completion. Returns false when the caller should issue its own full
+--- path request.
+local function join_shared_route(rec, group, key)
+  local nav = rec.nav
+  local entity = rec.entity
+  local wps = group.waypoints
+  if not (wps and #wps > 0 and nav.goal) then
+    return false
+  end
+  local pos = entity.position
+  local best_i, best_sq = nil, math.min(SHARE_JOIN_RADIUS ^ 2,
+    Util.distance_sq(pos, nav.goal) / 4)
+  --- Prefer a later waypoint on ties. A connector longer than half the
+  --- direct trip saves little search work. Never path to the final node twice.
+  for i = 1, #wps - 1 do
+    local d = Util.distance_sq(pos, wps[i])
+    if d <= best_sq then
+      best_i, best_sq = i, d
+    end
+  end
+  if not best_i then return false end
+  local target = wps[best_i]
+  local opts = nav.opts or {}
+  local min_dist_sq = opts.min_path_dist_sq or MIN_PATH_DIST_SQ
+  if Util.distance_sq(pos, target) < min_dist_sq then
+    local merged = merge_shared_route({}, group, best_i, target)
+    apply_waypoints(rec, merged)
+    return true
+  end
+  nav.share_key = key
+  nav.share_wait = nil
+  nav.share_join = {group = group, index = best_i, target = {x = target.x, y = target.y}}
+  nav.path_goal = nil
+  if request_path(rec, target) == "issued" and nav.request_id then
+    return true
+  end
+  nav.share_join = nil
+  nav.share_key = nil
+  return false
+end
+
+--- A failed connector says nothing about reachability of the actual goal.
+local function fallback_own_path(rec)
+  local nav = rec.nav
+  local entity = rec.entity
+  nav.share_key = nil
+  nav.share_owner = nil
+  nav.share_wait = nil
+  nav.share_join = nil
+  nav.path_goal = nil
+  nav.busy_retries = nil
+  local outcome = request_path(rec)
+  if outcome == "issued" and nav.request_id then
+    set_autopilot(entity, nav, nil)
+  else
+    set_autopilot(entity, nav, nav.goal)
+  end
+end
+
 --- Order an entity to `goal`. Must:
 ---  - set rec.nav = {goal=goal, request_id=?, waypoints=nil, wp_index=?,
 ---    stall_since=?, repath_count=0, opts=resolved}
----  - immediately set entity.autopilot_destination = goal so it starts walking
+---  - clear stale orders while waiting for a route or connector
 ---  - fire surface.request_path (bounding_box from entity prototype,
 ---    collision mask appropriate for spider-vehicle: blocks on `player`-layer
 ---    tiles — water/lava/oceans — and steps over every entity, cliffs
@@ -406,7 +591,9 @@ end
 ---@param goal MapPosition
 ---@param opts table|string?  {purpose=string, collision_mask=table
 ---       (default SPIDER_PATH_MASK), snap_to_land=bool (default true),
----       min_path_dist_sq=n, request_tag=any (default unit_number),
+---       min_path_dist_sq=n, share_path=bool (default true: share one path
+---       request with other spiders heading to the same destination),
+---       request_tag=any (default unit_number),
 ---       speed_fn=fun(entity)->n, stop_fn=fun(entity)};
 ---       a bare string is treated as {purpose = string}
 function Pathing.order_move(rec, goal, opts)
@@ -423,8 +610,15 @@ function Pathing.order_move(rec, goal, opts)
   --- marker dies with the rebuilt nav). A genuinely different goal
   --- orphans the stale request as before.
   local old_nav = rec.nav
+  local min_dist_sq = o.min_path_dist_sq or MIN_PATH_DIST_SQ
   local carry = old_nav and old_nav.request_id
-    and Util.distance_sq(snapped, old_nav.goal) < (o.min_path_dist_sq or MIN_PATH_DIST_SQ)
+    and Util.distance_sq(snapped, old_nav.goal) < min_dist_sq
+  local long_hop = Util.distance_sq(entity.position, snapped) >= min_dist_sq
+  local new_key = o.share_path and long_hop and shared_key(entity, snapped, o) or nil
+  if old_nav and old_nav.share_key and old_nav.share_key ~= new_key then
+    release_shared_owner(old_nav)
+    carry = false
+  end
   if old_nav and old_nav.request_id and not carry then
     Pathing.take_request(old_nav.request_id)
   end
@@ -443,23 +637,43 @@ function Pathing.order_move(rec, goal, opts)
     opts = o,
   }
   local nav = rec.nav
-  --- Compute the route FIRST: the entity waits for the path and then walks
-  --- every queued node, instead of straight-lining toward the goal and
-  --- pressing water while the request is in flight. Clear any queued
-  --- destinations first so a superseded leg isn't walked.
+  if carry then
+    nav.busy_retries = old_nav.busy_retries
+    nav.retry_count = old_nav.retry_count
+    nav.origin_idx = old_nav.origin_idx
+    nav.share_key = old_nav.share_key
+    nav.share_owner = old_nav.share_owner
+    nav.share_join = old_nav.share_join
+  end
   set_autopilot(entity, nav, nil)
-  --- Even a torso wedged on blocked terrain still gets a request: the
-  --- entity origin fails but leg origins straddle what blocks the body.
-  --- This goal just failed for someone: don't burn another request on it —
-  --- park and flag failed (empty-path rate was ~5/s of retry spam).
+  if carry then return end
   if goal_blacklisted(entity, snapped) then
+    release_shared_owner(nav)
     nav.failed = true
     pcall(function()
       stop_entity(entity, nav.opts)
     end)
     return
   end
+  if new_key then
+    local group = shared_route(new_key)
+    if not group then
+      group = {since = game.tick, leader = entity}
+      shared_map()[new_key] = group
+      nav.share_key = new_key
+      nav.share_owner = group
+    elseif not group.waypoints then
+      nav.share_key = new_key
+      nav.share_wait = true
+      return
+    elseif join_shared_route(rec, group, new_key) then
+      return
+    end
+  end
   request_path(rec)
+  if nav.share_owner and not nav.request_id then
+    release_shared_owner(nav)
+  end
   --- No request fired: short hop, or the API rejected the call — straight
   --- line is the only option left.
   if not nav.request_id then
@@ -531,10 +745,17 @@ function Pathing.on_path_finished(rec, event)
     --- treating it as a failure was pushing every spider to vanilla
     --- straight-lines over water.
     nav.busy_retries = (nav.busy_retries or 0) + 1
+    local join = nav.share_join
     if nav.busy_retries <= 10 then
       nav.path_goal = nil
-      request_path(rec)
+      if request_path(rec, join and join.target) ~= "issued" and join then
+        fallback_own_path(rec)
+      end
+    elseif join then
+      nav.retry_count = 0
+      fallback_own_path(rec)
     else
+      release_shared_owner(nav)
       nav.failed = true
     end
     return
@@ -553,6 +774,10 @@ function Pathing.on_path_finished(rec, event)
     end
   end
   if not path or #path == 0 or path_blocked then
+    if nav.share_join then
+      fallback_own_path(rec)
+      return
+    end
     --- Rate-limited diagnostic: position+surface pinpoints the failing
     --- area without flooding the log at ~5/sec.
     if game.tick % 600 == 0 then
@@ -575,6 +800,7 @@ function Pathing.on_path_finished(rec, event)
       --- doesn't burn a request on it, then park — the consumer sees
       --- nav.failed and decides what to do next.
       blacklist_map()[goal_key(entity.surface.index, nav.goal)] = game.tick
+      release_shared_owner(nav)
       give_up(entity, nav)
     end
     return
@@ -601,13 +827,32 @@ function Pathing.on_path_finished(rec, event)
     end
   end
   if #wps == 0 then
+    local join = nav.share_join
     nav.retry_count = (nav.retry_count or 0) + 1
     if nav.retry_count <= MAX_RETRIES then
       nav.path_goal = nil
-      request_path(rec)
+      if request_path(rec, join and join.target) ~= "issued" and join then
+        fallback_own_path(rec)
+      end
+    elseif join then
+      nav.retry_count = 0
+      fallback_own_path(rec)
     else
+      release_shared_owner(nav)
       nav.failed = true
     end
+    return
+  end
+  if nav.share_join then
+    local join = nav.share_join
+    local group = shared_route(nav.share_key)
+    if group ~= join.group then
+      nav.retry_count = 0
+      fallback_own_path(rec)
+      return
+    end
+    wps = merge_shared_route(wps, group, join.index, join.target)
+    apply_waypoints(rec, wps)
     return
   end
   --- The pathfinder only gets within `radius` of the goal; append the exact
@@ -615,15 +860,16 @@ function Pathing.on_path_finished(rec, event)
   if Util.distance_sq(wps[#wps], nav.goal) > WAYPOINT_REACH_SQ then
     wps[#wps + 1] = {x = nav.goal.x, y = nav.goal.y}
   end
-  nav.waypoints = wps
-  nav.wp_index = 1
-  nav.stall_since = nil
-  nav.retry_count = 0
-  nav.origin_idx = 0
-  sync_wp_index(entity, nav)
-  if nav.wp_index <= #wps then
-    feed_waypoints(entity, nav)
+  local group = nav.share_owner
+  if group then
+    group.leader = nil
+    group.ready_at = game.tick
+    group.waypoints = {}
+    for i, wp in ipairs(wps) do
+      group.waypoints[i] = {x = wp.x, y = wp.y}
+    end
   end
+  apply_waypoints(rec, wps)
 end
 
 --- Per-call-site stall watchdog. If speed ~0 while far from goal for
@@ -637,6 +883,21 @@ function Pathing.tick(rec)
   end
   local entity = rec.entity
   if not (entity and entity.valid) then
+    return
+  end
+
+  if nav.share_wait or nav.share_join then
+    if Pathing.externally_driven(rec) then
+      Pathing.reset(rec)
+      return
+    end
+  end
+  if nav.share_wait then
+    local group = shared_route(nav.share_key)
+    if not group or group.waypoints then
+      --- Re-enter normal selection so only the first orphan becomes owner.
+      Pathing.order_move(rec, nav.goal, nav.opts)
+    end
     return
   end
 
@@ -654,6 +915,14 @@ function Pathing.tick(rec)
     Pathing.take_request(nav.request_id)
     nav.request_id = nil
     nav.path_goal = nil
+    if nav.share_join then
+      nav.retry_count = 0
+      fallback_own_path(rec)
+      return
+    end
+    if nav.share_owner then
+      release_shared_owner(nav)
+    end
   end
 
   --- Position watchdog: the speed-based stall checks below miss a spider
@@ -677,6 +946,7 @@ function Pathing.tick(rec)
       if request_path(rec) ~= "cooldown" then
         nav.repath_count = (nav.repath_count or 0) + 1
         if nav.repath_count > MAX_REPATHS then
+          release_shared_owner(nav)
           give_up(entity, nav)
           return
         end
@@ -758,6 +1028,7 @@ function Pathing.tick(rec)
   if request_path(rec) ~= "cooldown" then
     nav.repath_count = (nav.repath_count or 0) + 1
     if nav.repath_count > MAX_REPATHS then
+      release_shared_owner(nav)
       give_up(entity, nav)
     end
   end
@@ -888,6 +1159,17 @@ function Pathing.append_goal(rec, position)
   if not nav then
     return
   end
+  if nav.share_owner then
+    release_shared_owner(nav)
+  end
+  if nav.share_join and nav.request_id then
+    Pathing.take_request(nav.request_id)
+    nav.request_id = nil
+    nav.path_goal = nil
+  end
+  nav.share_key = nil
+  nav.share_wait = nil
+  nav.share_join = nil
   nav.waypoints = nav.waypoints or {}
   nav.waypoints[#nav.waypoints + 1] = position
   nav.goal = position
@@ -900,8 +1182,13 @@ end
 --- stale request completions can't corrupt a newer route.
 function Pathing.reset(rec)
   local nav = rec.nav
-  if nav and nav.request_id then
-    Pathing.take_request(nav.request_id)
+  if nav then
+    if nav.share_owner then
+      release_shared_owner(nav)
+    end
+    if nav.request_id then
+      Pathing.take_request(nav.request_id)
+    end
   end
   rec.nav = {}
 end
@@ -912,8 +1199,13 @@ function Pathing.cancel(rec)
     return
   end
   local nav = rec.nav
-  if nav and nav.request_id then
-    Pathing.take_request(nav.request_id)
+  if nav then
+    if nav.share_owner then
+      release_shared_owner(nav)
+    end
+    if nav.request_id then
+      Pathing.take_request(nav.request_id)
+    end
   end
   local entity = rec.entity
   if entity and entity.valid then

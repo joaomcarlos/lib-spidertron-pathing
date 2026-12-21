@@ -71,15 +71,30 @@ end)
 -- Pathing.tick(rec) every ~20 ticks is the proven cadence.
 ```
 
+### Shared destinations
+
+By default, spiders with the same snapped goal, surface, force, prototype
+and collision mask share the first long route. Keep calling `Pathing.tick`
+for waiting followers. They pick the nearest intermediate waypoint within
+64 tiles and half their straight-line distance to the goal. Ties favor
+the later waypoint. Short joins use autopilot directly (under 20 tiles by
+default). Longer joins request a path to that waypoint and follow the
+remaining route. If no waypoint qualifies or a connector fails, the spider
+requests its own route.
+
+Completed routes expire after 1,200 ticks. Set `share_path = false` on
+an order to bypass sharing. Run `luajit tests/shared_routes.lua` from the
+library root to exercise the request and event flow.
+
 ### API
 
 | Function | Purpose |
 |---|---|
-| `Pathing.order_move(rec, goal, opts)` | Order a move; kicks autopilot, then refines via async path request |
+| `Pathing.order_move(rec, goal, opts)` | Order a move and wait for a route on long trips |
 | `Pathing.take_request(request_id)` | Resolve a finished path request to `{tag, purpose}`; nil = foreign request |
 | `Pathing.on_path_finished(rec, event)` | Feed the raw `on_script_path_request_finished` event; staleness resolved internally |
 | `Pathing.on_command_completed(rec)` | Feed `on_spider_command_completed`; advances the waypoint queue |
-| `Pathing.tick(rec)` | Stall watchdog: bump waypoints, repath, or fail |
+| `Pathing.tick(rec)` | Resolve waiting followers and recover stalled routes |
 | `Pathing.arrived(rec)` | True when within ~4 tiles of `nav.goal` and ~stopped |
 | `Pathing.externally_driven(rec)` | True while a foreign destination (player route, another mod) drives the entity |
 | `Pathing.append_goal(rec, pos)` | Extend the current route with an extra goal (shift-click semantics) |
