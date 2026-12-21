@@ -7,7 +7,7 @@ local goal = pos(200)
 local function spider(x, y)
   units = units + 1
   local surface = {
-    index = 1, get_tile = function() return nil end,
+    index = 1, name = "nauvis", get_tile = function() return nil end,
     request_path = function(args)
       requests[#requests + 1] = args
       return #requests
@@ -37,7 +37,7 @@ assert(player.entity.autopilot_destination.x == -30 and not player.nav.goal)
 P.tick(near)
 assert(#requests == 1 and near.entity.autopilot_destination.x == 80)
 P.append_goal(near, pos(300))
-assert(#leader.nav.waypoints == 4)
+assert(#near.nav.waypoints == 5)
 P.tick(side)
 assert(#requests == 2 and requests[2].goal.x == 80)
 finish(side, {}, true)
@@ -116,4 +116,41 @@ P.order_move(survivor, pos(700))
 dead.entity.valid = false
 P.tick(survivor)
 assert(survivor.nav.request_id and not survivor.nav.share_wait)
+
+storage = {}
+game.tick = 100000
+local array_goal = spider(0)
+P.order_move(array_goal, {200, 0}, {share_path = false})
+assert(array_goal.nav.goal.x == 200 and array_goal.nav.goal.y == 0)
+P.append_goal(array_goal, {300, 10})
+assert(array_goal.nav.goal.x == 300 and array_goal.nav.goal.y == 10)
+local mutable = {x = 400, y = 20}
+P.append_goal(array_goal, mutable)
+mutable.x = 999
+assert(array_goal.nav.goal.x == 400 and array_goal.nav.waypoints[#array_goal.nav.waypoints].x == 400)
+
+local foreign = spider(0)
+foreign.nav = {}
+foreign.entity.autopilot_destination = pos(-30)
+game.tick = 100001
+assert(P.externally_driven(foreign))
+game.tick = 103501
+foreign.entity.autopilot_destination = pos(-40)
+assert(P.externally_driven(foreign))
+game.tick = 104200
+assert(P.externally_driven(foreign))
+game.tick = 107102
+assert(not P.externally_driven(foreign))
+
+storage = {}
+game.tick = 120001
+local diag = spider(0)
+P.order_move(diag, pos(500), {share_path = false})
+local logs = {}
+local old_log = log
+log = function(msg) logs[#logs + 1] = msg end
+finish(diag, {})
+log = old_log
+assert(#logs == 1 and logs[1]:find("pos=", 1, true))
+
 print("shared routes passed")

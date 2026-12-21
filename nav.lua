@@ -1,9 +1,9 @@
 --- CONTRACT
 --- Pathfinding and movement execution for one vehicle record.
---- Goals: the entity starts moving immediately (vanilla autopilot), then the
---- route is refined async via surface.request_path so it routes around
---- impassable tiles instead of pushing into them; when the entity's own
---- position is wedged the request retries from odd-indexed leg origins
+--- Goals: the entity waits for an async surface.request_path route so it
+--- routes around impassable tiles instead of pushing into them. Short hops
+--- and rejected requests fall back to vanilla autopilot. When the entity's
+--- own position is wedged the request retries from odd-indexed leg origins
 --- with each leg's collision mask. Stalls are detected and re-paths
 --- issued.
 ---
@@ -177,6 +177,10 @@ local function same_pos(a, b)
   return a and b and math.abs(a.x - b.x) < 0.75 and math.abs(a.y - b.y) < 0.75
 end
 
+local function copy_position(pos)
+  return {x = pos.x or pos[1], y = pos.y or pos[2]}
+end
+
 --- autopilot_destination write that records what we set in nav.dest_set
 --- ({x,y}, or false for a clear). on_path_finished compares the live
 --- destination against this to catch a player or another mod taking over
@@ -326,6 +330,7 @@ end
 --- FAIL_LOG_INTERVAL: the large_entity incident flooded factorio-current.log
 --- at ~2/s forever. Runtime-only diagnostics, stays out of storage.
 local fail_log_at = {}
+local empty_path_log_at = nil
 --- API-failure health lives in storage keyed by unit_number: storage is
 --- the only deterministic state (save/load and MP joining clients share
 --- it) — a module local would let a joining client disagree on whether
@@ -355,8 +360,8 @@ end
 --- it. Any previous pending request is un-tracked first so at most one
 --- request per record is live: stale completions then die inside
 --- Pathing.take_request. An API rejection rate-limits its log line and
---- cools down re-requests (REQUEST_FAIL_COOLDOWN); vanilla autopilot is
---- already walking to nav.goal. Returns "issued" when a request is in
+--- cools down re-requests (REQUEST_FAIL_COOLDOWN); callers may straight-line
+--- only when no request is in flight. Returns "issued" when a request is in
 --- flight, "rejected" when the API threw, "cooldown" when suppressed by
 --- REQUEST_FAIL_COOLDOWN, and nil when skipped for deterministic reasons
 --- (no goal, short hop, same-goal dedupe) — callers use it so retry
@@ -602,6 +607,7 @@ function Pathing.order_move(rec, goal, opts)
     return
   end
   local o = resolve_opts(opts)
+  goal = copy_position(goal)
   --- A goal sitting on water is unreachable: snap it to the nearest shore
   --- (patrol/engage points, stray remote clicks) instead of stalling.
   local snapped = o.snap_to_land and snap_goal(entity, goal) or goal
@@ -780,8 +786,11 @@ function Pathing.on_path_finished(rec, event)
     end
     --- Rate-limited diagnostic: position+surface pinpoints the failing
     --- area without flooding the log at ~5/sec.
-    if game.tick % 600 == 0 then
-      log("lib-spidertron-pathing: path empty on " .. entity.surface.name .. " goal=" .. math.floor(nav.goal.x) .. "," .. math.floor(nav.goal.y))
+    if not empty_path_log_at or (game.tick - empty_path_log_at) >= 600 then
+      empty_path_log_at = game.tick
+      log("lib-spidertron-pathing: path empty on " .. entity.surface.name
+        .. " goal=" .. math.floor(nav.goal.x) .. "," .. math.floor(nav.goal.y)
+        .. " pos=" .. math.floor(entity.position.x) .. "," .. math.floor(entity.position.y))
     end
     --- Torso origin failed: retry from the next odd leg — legs straddle
     --- obstacles that wedge the body. Only when every leg has failed does
@@ -814,34 +823,12 @@ function Pathing.on_path_finished(rec, event)
   local MIN_NODE_GAP_SQ = 100
   local wps = {}
   local last = entity.position
-  local raw = {}
-  for _, node in pairs(path) do
-    if node.position then
-      raw[#raw + 1] = {x = node.position.x, y = node.position.y}
+  for i, node in ipairs(path) do
+    local pos = node.position
+    if i == #path or Util.distance_sq(last, pos) >= MIN_NODE_GAP_SQ then
+      wps[#wps + 1] = {x = pos.x, y = pos.y}
+      last = pos
     end
-  end
-  for i, node in ipairs(raw) do
-    if i == #raw or Util.distance_sq(last, node) >= MIN_NODE_GAP_SQ then
-      wps[#wps + 1] = node
-      last = node
-    end
-  end
-  if #wps == 0 then
-    local join = nav.share_join
-    nav.retry_count = (nav.retry_count or 0) + 1
-    if nav.retry_count <= MAX_RETRIES then
-      nav.path_goal = nil
-      if request_path(rec, join and join.target) ~= "issued" and join then
-        fallback_own_path(rec)
-      end
-    elseif join then
-      nav.retry_count = 0
-      fallback_own_path(rec)
-    else
-      release_shared_owner(nav)
-      nav.failed = true
-    end
-    return
   end
   if nav.share_join then
     local join = nav.share_join
@@ -873,9 +860,9 @@ function Pathing.on_path_finished(rec, event)
 end
 
 --- Per-call-site stall watchdog. If speed ~0 while far from goal for
---- N ticks, bump waypoint or re-request path (max ~3 repaths, then give up
---- and let vanilla autopilot grind). Must be cheap: runs every ~20 ticks
---- per entity.
+--- N ticks, bump waypoint or re-request path (max ~3 repaths, then park the
+--- entity failed and let the consumer choose another goal). Must be cheap:
+--- runs every ~20 ticks per entity.
 function Pathing.tick(rec)
   local nav = rec.nav
   if not (nav and nav.goal) then
@@ -1062,6 +1049,7 @@ function Pathing.externally_driven(rec)
   end)
   if not ok2 or not dest then
     nav.ext_since = nil
+    nav.ext_dest = nil
     return false --- nothing driving it
   end
   local external
@@ -1080,12 +1068,18 @@ function Pathing.externally_driven(rec)
   end
   if not external then
     nav.ext_since = nil
+    nav.ext_dest = nil
     return false
   end
   --- Grace release: a stale destination held for a while lets the consumer
   --- take over (order_move clears it anyway). Live user routes keep
-  --- changing their destination, which resets the clock implicitly.
-  nav.ext_since = nav.ext_since or game.tick
+  --- changing their destination, which resets the clock.
+  if not same_pos(dest, nav.ext_dest) then
+    nav.ext_dest = {x = dest.x, y = dest.y}
+    nav.ext_since = game.tick
+  else
+    nav.ext_since = nav.ext_since or game.tick
+  end
   return (game.tick - nav.ext_since) <= EXTERNAL_GRACE
 end
 
@@ -1159,6 +1153,7 @@ function Pathing.append_goal(rec, position)
   if not nav then
     return
   end
+  position = copy_position(position)
   if nav.share_owner then
     release_shared_owner(nav)
   end
